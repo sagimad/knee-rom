@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>מדידת זווית ברך מווידאו – v0</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; padding: 16px; background: #f5f7fa; color: #1a1a1a; }
+  h1 { font-size: 1.3rem; margin: 0 0 4px; }
+  .sub { color: #555; font-size: 0.9rem; margin-bottom: 14px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  label { font-weight: bold; display: block; margin-bottom: 6px; }
+  select, button, input[type=file] { font-size: 1rem; }
+  button { background: #1f4e79; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; margin: 4px 0; }
+  button:disabled { background: #9aa9b8; }
+  #status { font-weight: bold; margin-top: 8px; }
+  .stage { position: relative; width: 100%; }
+  video, #overlay { width: 100%; display: block; border-radius: 8px; }
+  #overlay { position: absolute; top: 0; left: 0; pointer-events: none; }
+  #live { font-size: 2rem; font-weight: bold; text-align: center; margin: 8px 0; }
+  .results { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; text-align: center; }
+  .results div { background: #eef3f8; border-radius: 8px; padding: 8px; }
+  .results b { display: block; font-size: 1.4rem; }
+  #chart { width: 100%; height: 220px; background: #fff; }
+  .hint { font-size: 0.85rem; color: #666; }
+</style>
+</head>
+<body>
+
+<h1>מדידת זווית ברך מווידאו</h1>
+<div class="sub">גרסה v0 – פרויקט גמר, הנדסה ביו-רפואית, אוניברסיטת בן-גוריון</div>
+
+<div class="card">
+  <label>1. בחר סרטון</label>
+  <input type="file" id="file" accept="video/*">
+  <p class="hint">צלם מהצד, כשכל הרגל (ירך, ברך וקרסול) בתוך התמונה.</p>
+
+  <label>2. איזו רגל?</label>
+  <select id="side">
+    <option value="auto">אוטומטי (הרגל הקרובה למצלמה)</option>
+    <option value="left">שמאל</option>
+    <option value="right">ימין</option>
+  </select>
+
+  <div>
+    <button id="run" disabled>3. נתח סרטון</button>
+  </div>
+  <div id="status">טוען את מודל הזיהוי...</div>
+</div>
+
+<div class="card">
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div id="live">– °</div>
+</div>
+
+<div class="card">
+  <label>תוצאות (כיפוף ברך: 0° = רגל ישרה)</label>
+  <div class="results">
+    <div>כיפוף מקסימלי<b id="rMax">–</b></div>
+    <div>כיפוף מינימלי<b id="rMin">–</b></div>
+    <div>טווח תנועה<b id="rRom">–</b></div>
+  </div>
+  <canvas id="chart"></canvas>
+  <button id="csv" disabled>הורד נתונים (CSV לאקסל)</button>
+</div>
+
+<script type="module">
+// ===== ספריית הזיהוי של Google (MediaPipe) =====
+import { PoseLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
+let landmarker = null;
+let data = [];          // כל המדידות: {t, angle, side, vis}
+let lastTs = -1;
+
+// מספרי הנקודות של MediaPipe: ירך, ברך, קרסול
+const LEGS = {
+  left:  { hip: 23, knee: 25, ankle: 27 },
+  right: { hip: 24, knee: 26, ankle: 28 },
+};
+
+// ===== שלב א: טעינת המודל =====
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+      delegate,
+    },
+    runningMode: "VIDEO",
+    numPoses: 1,
+  });
+  try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); }
+  catch { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); }
+  $("status").textContent = "המודל מוכן. בחר סרטון.";
+}
+loadModel().catch((e) => { $("status").textContent = "שגיאה בטעינת המודל: " + e.message; });
+
+// ===== שלב ב: בחירת סרטון =====
+$("file").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  video.src = URL.createObjectURL(f);
+  video.onloadedmetadata = () => {
+    overlay.width = video.videoWidth;
+    overlay.height = video.videoHeight;
+    $("run").disabled = !landmarker;
+    $("status").textContent = "הסרטון נטען. לחץ 'נתח סרטון'.";
+  };
+});
+
+// ===== חישוב זווית בין שלוש נקודות =====
+// מחזיר כיפוף ברך: 180 פחות הזווית הפנימית ירך-ברך-קרסול
+function kneeFlexion(hip, knee, ankle, W, H) {
+  const ax = (hip.x - knee.x) * W,   ay = (hip.y - knee.y) * H;
+  const bx = (ankle.x - knee.x) * W, by = (ankle.y - knee.y) * H;
+  const dot = ax * bx + ay * by;
+  const mag = Math.hypot(ax, ay) * Math.hypot(bx, by);
+  const inner = Math.acos(Math.min(1, Math.max(-1, dot / mag))) * 180 / Math.PI;
+  return 180 - inner;
+}
+
+function chooseSide(lm) {
+  const pick = $("side").value;
+  if (pick !== "auto") return pick;
+  const v = (s) => lm[LEGS[s].hip].visibility + lm[LEGS[s].knee].visibility + lm[LEGS[s].ankle].visibility;
+  return v("left") >= v("right") ? "left" : "right";
+}
+
+// ===== ציור הרגל על התמונה =====
+function draw(lm, side, angle) {
+  const W = overlay.width, H = overlay.height, L = LEGS[side];
+  ctx.clearRect(0, 0, W, H);
+  const p = (i) => [lm[i].x * W, lm[i].y * H];
+  ctx.lineWidth = Math.max(4, W / 150);
+  ctx.strokeStyle = "#00e5ff";
+  ctx.beginPath();
+  ctx.moveTo(...p(L.hip)); ctx.lineTo(...p(L.knee)); ctx.lineTo(...p(L.ankle));
+  ctx.stroke();
+  ctx.fillStyle = "#ff3d00";
+  for (const i of [L.hip, L.knee, L.ankle]) {
+    const [x, y] = p(i);
+    ctx.beginPath(); ctx.arc(x, y, ctx.lineWidth * 1.5, 0, 2 * Math.PI); ctx.fill();
+  }
+  const [kx, ky] = p(L.knee);
+  ctx.font = `bold ${Math.round(W / 18)}px Arial`;
+  ctx.fillStyle = "#ffffff";
+  ctx.strokeStyle = "#000000"; ctx.lineWidth = 3;
+  ctx.strokeText(angle.toFixed(0) + "°", kx + 15, ky);
+  ctx.fillText(angle.toFixed(0) + "°", kx + 15, ky);
+}
+
+// ===== שלב ג: ניתוח הסרטון, פריים אחרי פריים =====
+$("run").addEventListener("click", () => {
+  data = []; lastTs = -1;
+  $("run").disabled = true; $("csv").disabled = true;
+  $("status").textContent = "מנתח...";
+  video.currentTime = 0;
+  video.playbackRate = 0.5;   // לאט יותר = יותר פריימים נבדקים
+  video.play();
+  const step = () => {
+    if (video.ended || video.paused) { finish(); return; }
+    const ts = Math.round(video.currentTime * 1000);
+    if (ts > lastTs) {
+      lastTs = ts;
+      const res = landmarker.detectForVideo(video, ts);
+      if (res.landmarks && res.landmarks.length) {
+        const lm = res.landmarks[0];
+        const side = chooseSide(lm), L = LEGS[side];
+        const angle = kneeFlexion(lm[L.hip], lm[L.knee], lm[L.ankle], overlay.width, overlay.height);
+        const vis = Math.min(lm[L.hip].visibility, lm[L.knee].visibility, lm[L.ankle].visibility);
+        data.push({ t: ts / 1000, angle, side, vis });
+        draw(lm, side, angle);
+        $("live").textContent = angle.toFixed(0) + "°";
+      }
+    }
+    if ("requestVideoFrameCallback" in video) video.requestVideoFrameCallback(step);
+    else requestAnimationFrame(step);
+  };
+  if ("requestVideoFrameCallback" in video) video.requestVideoFrameCallback(step);
+  else requestAnimationFrame(step);
+});
+
+// ===== שלב ד: תוצאות =====
+function finish() {
+  $("run").disabled = false;
+  const good = data.filter((d) => d.vis > 0.5);   // רק פריימים שבהם הרגל זוהתה היטב
+  if (!good.length) { $("status").textContent = "לא זוהתה רגל. נסה סרטון מהצד, עם כל הרגל בתמונה."; return; }
+  const angles = good.map((d) => d.angle);
+  const max = Math.max(...angles), min = Math.min(...angles);
+  $("rMax").textContent = max.toFixed(1) + "°";
+  $("rMin").textContent = min.toFixed(1) + "°";
+  $("rRom").textContent = (max - min).toFixed(1) + "°";
+  $("status").textContent = `סיום. נותחו ${data.length} פריימים, מתוכם ${good.length} עם זיהוי טוב.`;
+  $("csv").disabled = false;
+  drawChart(good);
+}
+
+function drawChart(pts) {
+  const c = $("chart"), g = c.getContext("2d");
+  c.width = c.clientWidth * 2; c.height = 440;
+  const W = c.width, H = c.height, pad = 60;
+  g.clearRect(0, 0, W, H);
+  const tMax = pts[pts.length - 1].t || 1;
+  const aMax = Math.max(10, Math.ceil(Math.max(...pts.map((p) => p.angle)) / 10) * 10);
+  const X = (t) => pad + (t / tMax) * (W - 2 * pad);
+  const Y = (a) => H - pad - (a / aMax) * (H - 2 * pad);
+  g.strokeStyle = "#ccc"; g.fillStyle = "#555"; g.font = "22px Arial"; g.lineWidth = 1;
+  for (let a = 0; a <= aMax; a += aMax / 5) {
+    g.beginPath(); g.moveTo(pad, Y(a)); g.lineTo(W - pad, Y(a)); g.stroke();
+    g.fillText(a.toFixed(0) + "°", 4, Y(a) + 7);
+  }
+  g.fillText("זמן (שניות) →", W / 2, H - 12);
+  g.strokeStyle = "#1f4e79"; g.lineWidth = 4;
+  g.beginPath();
+  pts.forEach((p, i) => (i ? g.lineTo(X(p.t), Y(p.angle)) : g.moveTo(X(p.t), Y(p.angle))));
+  g.stroke();
+}
+
+// ===== הורדת הנתונים לאקסל =====
+$("csv").addEventListener("click", () => {
+  const rows = ["time_s,knee_flexion_deg,side,visibility",
+    ...data.map((d) => `${d.t.toFixed(3)},${d.angle.toFixed(2)},${d.side},${d.vis.toFixed(2)}`)];
+  const blob = new Blob([rows.join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "knee_angles.csv";
+  a.click();
+});
+</script>
+</body>
+</html>
